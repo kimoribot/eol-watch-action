@@ -1,0 +1,24 @@
+name: test
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run offline tests (no pytest required)
+        run: python3 tools/run_tests.py
+      - name: Action smoke against the sample lockfile
+        id: smoke
+        uses: ./
+        with:
+          lockfile: sample/package-lock.json
+          warn-within-days: "90"
+      - name: Outputs are wired
+        run: |
+          echo "failing=${{ steps.smoke.outputs.failing }}"
+          echo "warnings=${{ steps.smoke.outputs.warnings }}"
+          # sample lockfile has 1 deprecated package + node 16 (past EOL)
+          [ "${{ steps.smoke.outputs.failing }}" -ge 1 ]

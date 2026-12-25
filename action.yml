@@ -1,0 +1,41 @@
+name: eol-watch
+description: Flag end-of-life runtimes and deprecated npm packages from package-lock.json, with days-to-EOL in the CI summary
+author: eol-watch
+branding:
+  icon: clock
+  color: yellow
+inputs:
+  lockfile:
+    description: Path to package-lock.json
+    required: false
+    default: package-lock.json
+  runtime:
+    description: Runtime cycle to check against endoflife.date (node or python); empty = auto from package.json engines
+    required: false
+    default: ""
+  warn-within-days:
+    description: Warn when a runtime reaches end-of-life within this many days
+    required: false
+    default: "90"
+  fail-on:
+    description: "never | warning | error — error fails the job on past-EOL/deprecated, warning also fails on soon-EOL"
+    required: false
+    default: never
+outputs:
+  failing:
+    description: Count of failing findings (past EOL runtime, deprecated packages)
+    value: ${{ steps.check.outputs.failing }}
+  warnings:
+    description: Count of soon-to-be-end-of-life findings
+    value: ${{ steps.check.outputs.warnings }}
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      env:
+        EOLW_LOCKFILE: ${{ inputs.lockfile }}
+        EOLW_RUNTIME: ${{ inputs.runtime }}
+        EOLW_WARN_DAYS: ${{ inputs.warn-within-days }}
+        EOLW_FAIL_ON: ${{ inputs.fail-on }}
+      run: python3 "${{ github.action_path }}/check.py"
