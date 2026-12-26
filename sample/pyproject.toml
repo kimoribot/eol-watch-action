@@ -1,0 +1,31 @@
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.poetry]
+name = "eol-watch-sample"
+version = "0.1.0"
+description = "Sample pyproject.toml: exact pins get checked, ranges only counted"
+authors = ["eol-watch <noreply@example.com>"]
+
+[tool.poetry.dependencies]
+python = "^3.11"
+requests = "2.31.0"          # exact pin -> checked
+urllib3 = "^2.0"             # range -> counted as unpinned, never guessed
+
+[tool.poetry.group.dev.dependencies]
+pytest = "==8.0.0"           # exact pin in a dev group -> checked
+
+[project]
+name = "eol-watch-sample"
+requires-python = ">=3.11"
+dependencies = [
+  "click==8.1.7",            # PEP-621 exact pin -> checked
+  "rich>=13",                # range -> counted
+]
+
+[project.optional-dependencies]
+cli = ["arrow==1.2.3"]       # exact pin in an extra -> checked
+
+[dependency-groups]
+ci = ["coverage==7.4.0"]     # PEP-735 group -> checked

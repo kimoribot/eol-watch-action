@@ -12,16 +12,31 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 class MonkeyPatch:
     def __init__(self):
         self._undo = []
+        self._env = []
 
     def setattr(self, target, name, value):
         old = getattr(target, name)
         self._undo.append((target, name, old))
         setattr(target, name, value)
 
+    def setenv(self, name, value):
+        self._env.append((name, os.environ.get(name)))
+        os.environ[name] = value
+
+    def delenv(self, name, raising=True):
+        self._env.append((name, os.environ.get(name)))
+        os.environ.pop(name, None)
+
     def undo(self):
         for target, name, old in reversed(self._undo):
             setattr(target, name, old)
         self._undo = []
+        for name, old in reversed(self._env):
+            if old is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = old
+        self._env = []
 
 
 def main():

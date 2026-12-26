@@ -1,12 +1,12 @@
 name: eol-watch
-description: Flag end-of-life runtimes and deprecated npm packages from package-lock.json, with days-to-EOL in the CI summary
+description: Flag end-of-life runtimes and Docker base images plus deprecated npm/PyPI packages, with days-to-EOL in the CI summary
 author: eol-watch
 branding:
   icon: clock
   color: yellow
 inputs:
   lockfile:
-    description: Path to package-lock.json
+    description: "Path to a lockfile: package-lock.json, poetry.lock, uv.lock, pyproject.toml, or a Dockerfile (auto-detected by filename). A Dockerfile beside the lockfile is also checked."
     required: false
     default: package-lock.json
   runtime:
@@ -14,16 +14,16 @@ inputs:
     required: false
     default: ""
   warn-within-days:
-    description: Warn when a runtime reaches end-of-life within this many days
+    description: Warn when a runtime or base image reaches end-of-life within this many days
     required: false
     default: "90"
   fail-on:
-    description: "never | warning | error — error fails the job on past-EOL/deprecated, warning also fails on soon-EOL"
+    description: "never | warning | error — error fails the job on past-EOL/deprecated/yanked, warning also fails on soon-EOL"
     required: false
     default: never
 outputs:
   failing:
-    description: Count of failing findings (past EOL runtime, deprecated packages)
+    description: Count of failing findings (past-EOL runtime/base image, deprecated or yanked packages)
     value: ${{ steps.check.outputs.failing }}
   warnings:
     description: Count of soon-to-be-end-of-life findings
