@@ -1,0 +1,48 @@
+lockfileVersion: '6.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      left-pad:
+        specifier: ^1.3.0
+        version: 1.3.0
+      fresh:
+        specifier: 0.5.2
+        version: 0.5.2
+
+packages:
+
+  /fsevents@2.3.3:
+    resolution: {integrity: sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==}
+    engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
+    os: [darwin]
+
+  /left-pad@1.3.0:
+    resolution: {integrity: sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==}
+
+  /fresh@0.5.2:
+    resolution: {integrity: sha512-zJ2mQYM18rEFOudeV4GShTGIQ7RbzA7ozbU9I/XBpm7kqgMywgmylMwXHxZJmkVoYkna9d2pVXVXPdYTP9ej8Q==}
+    engines: {node: '>= 0.6'}
+
+  /@babel/core@7.24.0:
+    resolution: {integrity: sha512-QG+FrEg0YyDbCAK1vKb9svwtF5IeNm9h77dKu8Ip8Re55xZV8I+BLgBgF+I/Bk1j}
+    engines: {node: '>=6.9.0'}
+
+  /@company/tools@link:../tools:
+    resolution: {link: ../tools, type: directory}
+
+snapshots:
+
+  /left-pad@1.3.0: {}
+
+  /fresh@0.5.2: {}
+
+  /@babel/core@7.24.0(@babel/core@7.24.0):
+    dependencies:
+      '@babel/parser': 7.24.0
+      semver: 6.3.1

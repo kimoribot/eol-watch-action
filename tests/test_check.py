@@ -12,11 +12,17 @@ import check  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SAMPLE = os.path.join(ROOT, "sample")
+FIXTURES = os.path.join(ROOT, "tests", "fixtures")
 TODAY = date(2026, 12, 24)
 
 
 def read_sample(name):
     with open(os.path.join(SAMPLE, name), encoding="utf-8") as f:
+        return f.read()
+
+
+def read_fixture(name):
+    with open(os.path.join(FIXTURES, name), encoding="utf-8") as f:
         return f.read()
 
 
@@ -118,7 +124,14 @@ def test_lockfile_kind_detects_by_filename():
     assert check.lockfile_kind("pyproject.toml") == "pyproject"
     assert check.lockfile_kind("docker/Dockerfile") == "dockerfile"
     assert check.lockfile_kind("Dockerfile.dev") == "dockerfile"
-    assert check.lockfile_kind("Cargo.lock") == ""  # unknown: never pretend
+    assert check.lockfile_kind("yarn.lock") == "yarn"
+    assert check.lockfile_kind("web/yarn.lock") == "yarn"
+    assert check.lockfile_kind("pnpm-lock.yaml") == "pnpm"
+    assert check.lockfile_kind("services/api/pnpm-lock.yaml") == "pnpm"
+    assert check.lockfile_kind("go.mod") == "gomod"
+    assert check.lockfile_kind("Cargo.lock") == "cargo"
+    assert check.lockfile_kind("Cargo.toml") == ""  # manifest, not a lock: never pretend
+    assert check.lockfile_kind("requirements.txt") == ""
 
 
 # --------------------------------------------------------------------------
@@ -418,6 +431,135 @@ def test_action_inputs_unchanged():
     block = y.split("inputs:", 1)[1].split("outputs:", 1)[0]
     names = re.findall(r"^  ([\w-]+):", block, re.M)
     assert names == ["lockfile", "runtime", "warn-within-days", "fail-on"]
+
+
+# --------------------------------------------------------------------------
+# yarn.lock / pnpm-lock.yaml / go.mod / Cargo.lock parsers (v1.2)
+
+
+def test_parse_yarn_classic_pins():
+    pins, flavour, note = check.parse_yarn_lock(read_fixture("yarn-classic.lock"))
+    assert flavour == "v1"
+    got = {(p["name"], p["version"]) for p in pins}
+    assert {("left-pad", "1.3.0"), ("fresh", "0.5.2"), ("@babel/core", "7.24.0")} <= got
+    # a git-resolved block has no registry version: it must not be looked up
+    assert not any(n == "from-github" for n, _ in got)
+
+
+def test_parse_yarn_berry_pins():
+    pins, flavour, note = check.parse_yarn_lock(read_fixture("yarn-berry.lock"))
+    assert flavour == "berry"
+    got = {(p["name"], p["version"]) for p in pins}
+    assert got == {("left-pad", "1.3.0"), ("fresh", "0.5.2"), ("@babel/core", "7.24.0")}
+    # workspace members carry no registry record; their version line is not a pin
+    assert not any(n in ("eol-watch-sample", "internal-tool") for n, _ in got)
+
+
+def test_parse_pnpm_lock_v6():
+    pins, note = check.parse_pnpm_lock(read_fixture("pnpm-lock-v6.yaml"))
+    got = {(p["name"], p["version"]) for p in pins}
+    assert {("left-pad", "1.3.0"), ("fresh", "0.5.2"), ("@babel/core", "7.24.0"),
+            ("fsevents", "2.3.3")} <= got
+    assert not any(n.startswith("@company") for n, _ in got)  # link: dir dep
+    assert len(pins) == len(got)  # snapshots repeat packages; each pin counted once
+
+
+def test_parse_pnpm_lock_v9():
+    pins, note = check.parse_pnpm_lock(read_fixture("pnpm-lock-v9.yaml"))
+    got = {(p["name"], p["version"]) for p in pins}
+    assert {("left-pad", "1.3.0"), ("fresh", "0.5.2"), ("@babel/core", "7.24.0")} <= got
+    assert not any(n == "my-app" for n, _ in got)  # link:. is not a registry pin
+
+
+def test_parse_go_mod():
+    go_version, requires = check.parse_go_mod(read_fixture("go.mod"))
+    assert go_version == "1.21"
+    mods = {r["module"]: r for r in requires}
+    assert mods["github.com/gin-gonic/gin"]["version"] == "v1.9.1"
+    assert mods["github.com/gin-gonic/gin"]["indirect"] is False
+    assert mods["github.com/bytedance/sonic"]["indirect"] is True
+    assert "github.com/google/uuid" in mods      # single-line require
+    assert "gopkg.in/yaml.v2" not in mods        # exclude is not a requirement
+    assert "golang.org/x/net" not in mods        # replace is not a requirement
+
+
+def test_parse_cargo_lock_and_registry_filter():
+    pins, note = check.parse_cargo_lock(read_fixture("Cargo.lock"))
+    got = {(p["name"], p["version"]) for p in pins}
+    assert {("bitflags", "1.3.2"), ("bitvec", "0.19.0"), ("libc", "0.2.150")} <= got
+    names = {p["name"] for p in check.cratesio_pins(pins)}
+    # workspace member (no source) and git dep have no crates.io record: dropped
+    assert names == {"bitflags", "bitvec", "libc"}
+
+
+def test_npm_and_crate_verdicts():
+    assert check._npm_verdict({"deprecated": "use x"}) == ("deprecated package", "use x")
+    assert check._npm_verdict({"name": "fine"}) is None
+    assert check._crate_verdict({"yanked": True, "yanked_reason": "hole"}) \
+        == ("yanked package", "version yanked on crates.io: hole")
+    assert check._crate_verdict({"yanked": False}) is None
+
+
+def test_npm_deprecated_offline(monkeypatch):
+    def fake(name, version, timeout=15):
+        return {"deprecated": "left-pad is deprecated"} if name == "left-pad" else {}
+    monkeypatch.setattr(check, "fetch_npm", fake)
+    f = check.npm_deprecated([{"name": "left-pad", "version": "1.3.0"},
+                              {"name": "fresh", "version": "0.5.2"}], TODAY)
+    dep = [x for x in f if x["kind"] == "deprecated package"]
+    assert len(dep) == 1 and dep[0]["item"] == "left-pad@1.3.0" and dep[0]["state"] == "past"
+    assert not any(x["state"] == "ok" for x in f)  # a finding means no all-clear note
+
+    monkeypatch.setattr(check, "fetch_npm", lambda name, version, timeout=15: {})
+    clean = check.npm_deprecated([{"name": "fresh", "version": "0.5.2"}], TODAY)
+    assert any(x["state"] == "ok" and "checked" in x["item"] for x in clean)
+
+
+def test_crates_yanked_offline(monkeypatch):
+    def fake(name, version, timeout=15):
+        return {"yanked": True, "yanked_reason": "oops"} if name == "bitvec" else {"yanked": False}
+    monkeypatch.setattr(check, "fetch_crates", fake)
+    f = check.crates_yanked([{"name": "bitvec", "version": "0.19.0"},
+                             {"name": "libc", "version": "0.2.150"}], TODAY)
+    y = [x for x in f if x["kind"] == "yanked package"]
+    assert len(y) == 1 and y[0]["state"] == "past" and "oops" in y[0]["detail"]
+
+
+def test_registry_unknowns_stay_unknown(monkeypatch):
+    def fake(name, version, timeout=15):
+        raise urllib.error.HTTPError("https://x", 404, "nope", {}, None)
+    monkeypatch.setattr(check, "fetch_npm", fake)
+    f = check.npm_deprecated([{"name": "ghost", "version": "0.1.0"}], TODAY)
+    assert all(x["state"] == "unknown" for x in f)
+    assert not any(x["state"] == "past" for x in f)
+
+
+def test_analyze_gomod_real_verdict_plus_info_rows(monkeypatch):
+    monkeypatch.setattr(check, "fetch_cycles",
+                        lambda p: [{"cycle": "1.21", "eol": "2024-08-13"},
+                                   {"cycle": "1.23", "eol": "2026-08-12"}])
+    go_version, requires = check.parse_go_mod(read_fixture("go.mod"))
+    f = check.analyze({}, "", "", 90, TODAY, gomod=(go_version, requires))
+    go = [x for x in f if x["kind"].startswith("go ")]
+    assert go and go[0]["state"] == "past" and "2024-08-13" in go[0]["detail"]
+    info = [x for x in f if x["state"] == "info"]
+    assert info and all("no public per-module" in x["detail"] for x in info)
+    assert not any(x["state"] == "past" and x["kind"] == "go module" for x in f)
+
+
+def test_analyze_cargo_notes_skipped_nonregistry_packages(monkeypatch):
+    monkeypatch.setattr(check, "fetch_crates",
+                        lambda name, version, timeout=15: {"yanked": False})
+    pins, _ = check.parse_cargo_lock(read_fixture("Cargo.lock"))
+    f = check.analyze({}, "", "", 90, TODAY, cargo_pins=pins)
+    assert any("non-crates.io" in x["item"] and x["state"] == "unknown" for x in f)
+    assert not any(x["state"] == "past" for x in f)
+
+
+def test_render_handles_info_state():
+    out = check.render([{"kind": "go module", "item": "x@v1", "state": "info",
+                         "detail": "listed for reference", "source": "go.mod"}])
+    assert "· info" in out
 
 
 if __name__ == "__main__":

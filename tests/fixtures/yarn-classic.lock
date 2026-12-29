@@ -1,0 +1,22 @@
+# yarn v1 (classic) lockfile — hand-written sample for eol-watch's tests.
+# left-pad is the deprecated one; the git-resolved block must NOT be looked up
+# on the npm registry, and the scoped block exercises @scope name parsing.
+
+left-pad@^1.3.0:
+  version "1.3.0"
+  resolved "https://registry.yarnpkg.com/left-pad/-/left-pad-1.3.0.tgz#5b8a3a7765dfe001261dde915589e782f8c94d1e"
+  integrity sha512-XRcglhh3p2lHAu4gFg7pjphnf+620hmHXWIqP5bZ+pzgi7w6/AgewNJ+1rDiBRGjRYDZ9PaiC7BNrgcKUg==
+
+fresh@0.5.2:
+  version "0.5.2"
+  resolved "https://registry.yarnpkg.com/fresh/-/fresh-0.5.2.tgz#3d8cadd90d976569fa835ab1f8e4b23a105605a7"
+  integrity sha1-PYyt2Q2XZWn6g1qx+OSyOhBWBac=
+
+"@babel/core@^7.0.0":
+  version "7.24.0"
+  resolved "https://registry.yarnpkg.com/@babel/core/-/core-7.24.0.tgz#7ea6bcf5c330cc3f316e3dd554690c0030364737"
+  integrity sha512-A/7v7t3swT1cyX5u/GhFT+yzhPPSdlJHh0dfFfuBJs/T6uhVVD4namjWQM5JVWUzdCVXmbe6CY1TKJv9RAOcsw==
+
+from-github@github:sindresorhus/is-odd#v3.0.1:
+  version "3.0.1"
+  resolved "git+ssh://git@github.com/sindresorhus/is-odd.git#abc123def456"

@@ -11,6 +11,19 @@ Python (`poetry.lock`, `pyproject.toml`, `uv.lock`):
     classifier. A missing release or no network is reported as "unknown", never
     guessed at.
 
+Other lockfiles (`yarn.lock`, `pnpm-lock.yaml`, `go.mod`, `Cargo.lock`):
+  * yarn and pnpm locks resolve to ordinary npm packages, so their pins go
+    through the same npm registry deprecation lookup whichever flavour of lock
+    you have. Yarn v1 classic and Yarn Berry (`__metadata:`) are detected from
+    the file itself.
+  * Cargo.lock pins are looked up on the public crates.io API and flagged when
+    that exact version is yanked. Only crates.io sources are checked - workspace
+    members and git/path deps have no crates.io verdict to report.
+  * go.mod is thinner on purpose: the `go` directive is checked against
+    endoflife.date's Go cycles (real data), and every other `require` is listed
+    as informational. Nothing publishes per-module Go end-of-life dates, so we
+    do not invent any.
+
 Dockerfile (`Dockerfile` next to the lockfile, or point `lockfile` at one):
   * `FROM <image>:<tag>` lines for well-known official images are matched
     against endoflife.date cycles. Anything we can't match is skipped silently.
@@ -37,13 +50,20 @@ except ImportError:  # pragma: no cover - runner-dependent
 
 EOL_API = "https://endoflife.date/api/{product}.json"
 PYPI_API = "https://pypi.org/pypi/{name}/{version}/json"
+NPM_API = "https://registry.npmjs.org/{name}/{version}"
+CRATES_API = "https://crates.io/api/v1/crates/{name}/{version}"
 ATTRIBUTION = ("Runtime and base-image end-of-life dates provided by endoflife.date; "
-               "package status from PyPI (pypi.org)")
-UA = {"User-Agent": "eol-watch-action/1.0 (github.com/kimoribot/eol-watch-action)"}
+               "package status from PyPI (pypi.org), the npm registry and crates.io")
+UA = {"User-Agent": "eol-watch-action/1.2 (github.com/kimoribot/eol-watch-action)"}
 
-# Cap PyPI lookups per run so a huge lockfile can't stall a CI job. When a
+# Cap registry lookups per run so a huge lockfile can't stall a CI job. When a
 # lockfile has more pins than this, the summary says so instead of going quiet.
 MAX_PYPI_LOOKUPS = 100
+MAX_REGISTRY_LOOKUPS = 100
+
+# go.mod requires are listed without a verdict (nothing publishes per-module Go
+# EOL dates), so they are capped far lower: they are a reading list, not findings.
+MAX_GO_MODULE_ROWS = 50
 
 # Docker Hub *official* image -> endoflife.date product. Anything else (private
 # registries, org-scoped images) is skipped: we have no basis for a verdict.
@@ -61,6 +81,9 @@ DOCKER_PRODUCTS = {
 # Lockfile kinds we read as Python (see lockfile_kind).
 PYTHON_KINDS = ("poetry", "uv", "pyproject")
 
+# Lockfile kinds read as plain text rather than JSON or TOML.
+TEXT_KINDS = ("yarn", "pnpm", "gomod", "cargo")
+
 
 def load_lock(path):
     with open(path, encoding="utf-8") as f:
@@ -72,6 +95,14 @@ def lockfile_kind(path):
     base = os.path.basename(path or "").lower()
     if base == "package-lock.json":
         return "npm"
+    if base == "yarn.lock":
+        return "yarn"
+    if base == "pnpm-lock.yaml":
+        return "pnpm"
+    if base == "go.mod":
+        return "gomod"
+    if base == "cargo.lock":
+        return "cargo"
     if base == "poetry.lock":
         return "poetry"
     if base == "uv.lock":
@@ -124,6 +155,28 @@ def fetch_pypi(name, version, timeout=15):
     """Public PyPI JSON API for one exact release (yank status is per-release)."""
     url = PYPI_API.format(name=urllib.parse.quote(name, safe=""),
                           version=urllib.parse.quote(version, safe=""))
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def fetch_npm(name, version, timeout=15):
+    """Public npm registry metadata for one exact version (deprecation is per-release).
+
+    Same registry data npm itself shows on install, so yarn and pnpm locks get
+    the same verdict a package-lock.json would - minus the lockfile's own copy.
+    """
+    url = NPM_API.format(name=urllib.parse.quote(name, safe=""),
+                         version=urllib.parse.quote(version, safe=""))
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def fetch_crates(name, version, timeout=15):
+    """Public crates.io API for one exact version (yank status is per-release)."""
+    url = CRATES_API.format(name=urllib.parse.quote(name, safe=""),
+                            version=urllib.parse.quote(version, safe=""))
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
@@ -293,8 +346,475 @@ def parse_pyproject(text):
     return [{"name": n, "version": v} for n, v in sorted(pins.items())], unpinned, ""
 
 
+# ---------------------------------------------------------------------------
+# yarn.lock / pnpm-lock.yaml / go.mod / Cargo.lock
+#
+# All four are parsed line-wise with the stdlib: no YAML/TOML dependency is
+# added, and each parser reads only the keys that carry a name and a version.
+
+
+def _unquote(text):
+    text = (text or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1]
+    return text
+
+
+def _name_range_split(text):
+    """Index of the '@' separating an npm name from its range/version, else -1.
+
+    A plain name owns no other '@' (`left-pad@^1.3.0` splits at the first), and
+    a scoped name owns its leading one (`@babel/core@7.0.0` splits at the first
+    '@' after the '/').
+    """
+    if text.startswith("@"):
+        slash = text.find("/")
+        return text.find("@", slash) if slash != -1 else -1
+    return text.find("@", 1)
+
+
+_UNPINNED_PROTOCOLS = ("workspace:", "file:", "link:", "portal:", "git:", "git+",
+                       "github:", "http://", "https://", "ssh://")
+
+
+def _split_npm_descriptor(desc):
+    """(name, range) from a yarn/npm dependency descriptor, best effort.
+
+    Handles `left-pad@^1.3.0`, `@babel/core@7.0.0`, `@scope/x@npm:1.2.3` and
+    aliases (`alias@npm:real@1.2.3` -> `real`, `1.2.3`). Workspace, file, link
+    and git refs have no registry version, so they come back with an empty range
+    rather than a made-up one.
+    """
+    desc = _unquote(desc)
+    if not desc:
+        return "", ""
+    idx = _name_range_split(desc)
+    name, rng = (desc[:idx], desc[idx + 1:]) if idx > 0 else (desc, "")
+    rng = rng.strip()
+    if rng.startswith("npm:"):
+        target = rng[len("npm:"):]
+        t = _name_range_split(target)
+        if t > 0:                       # alias: `x@npm:real@1.2.3`
+            return target[:t], target[t + 1:].strip()
+        return name, target             # `x@npm:1.2.3` keeps the descriptor's name
+    if rng.startswith(_UNPINNED_PROTOCOLS):
+        return name, ""
+    return name, rng
+
+
+def parse_yarn_lock(text):
+    """Pinned [{name, version}] from a yarn.lock, v1 classic or Berry.
+
+    Returns (pins, flavour, note). Berry blocks carry an explicit `version:`
+    ("1.2.3" is the resolved version); v1 blocks take the version out of the
+    resolved tarball URL. Anything we can't read is dropped, not guessed.
+    """
+    flavour = yarn_lock_flavour(text)
+    if flavour == "berry":
+        return _parse_yarn_berry(text)
+    return _parse_yarn_v1(text)
+
+
+def yarn_lock_flavour(text):
+    """'berry' when the lock carries Yarn 2+ `__metadata:`, else 'v1'."""
+    for line in text.splitlines():
+        if line.strip() == "__metadata:":
+            return "berry"
+    return "v1"
+
+
+def _parse_yarn_v1(text):
+    pins, seen, block = [], set(), []
+
+    def flush():
+        if not block:
+            return
+        names = set()
+        for desc in re.split(r",\s+", block[0].rstrip(":")):
+            name, _rng = _split_npm_descriptor(desc.strip())
+            if name:
+                names.add(name)
+        version = ""
+        resolved = ""
+        for line in block[1:]:
+            m = re.match(r'^\s*version\s+"?([^"\s]+)"?\s*$', line)
+            if m:
+                version = m.group(1)
+            m = re.match(r'^\s*resolved\s+"?(\S+?)"?\s*$', line)
+            if m:
+                resolved = m.group(1)
+        if resolved and not _registry_ref(resolved):
+            version = ""  # git/file/link ref: not a registry package we can look up
+        for name in sorted(names):
+            if version and _looks_like_version(version) and (name, version) not in seen:
+                seen.add((name, version))
+                pins.append({"name": name, "version": version})
+        block.clear()
+
+    for raw in text.splitlines():
+        line = raw.rstrip("\n")
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not line[0].isspace():           # a new descriptor block
+            flush()
+            block.append(stripped)
+        elif block:
+            block.append(line)
+    flush()
+    return pins, "v1", ""
+
+
+# Registry hosts a yarn v1 `resolved:` can point at. Anything else (git+ssh://,
+# file:, a corporate mirror we can't name) has no npm-registry record to check.
+REGISTRY_HOSTS = ("registry.npmjs.org", "registry.yarnpkg.com", "registry.npmjs.com")
+
+
+def _registry_ref(url):
+    return any(host in (url or "") for host in REGISTRY_HOSTS)
+
+
+def _parse_yarn_berry(text):
+    pins, seen = [], set()
+    name = version = ""
+    in_metadata = False
+
+    def flush():
+        nonlocal name, version
+        if name and version and _looks_like_version(version) and (name, version) not in seen:
+            seen.add((name, version))
+            pins.append({"name": name, "version": version})
+        name = version = ""
+
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw[0].isspace():            # descriptor line: `name@range:`
+            flush()
+            in_metadata = stripped == "__metadata:"
+            if in_metadata:
+                continue
+            desc = stripped[:-1] if stripped.endswith(":") else stripped
+            name, rng = _split_npm_descriptor(desc)
+            if "@" not in _unquote(desc) or not rng:
+                # Not a `name@range` descriptor, or the range is a workspace:/
+                # link:/git: ref: a workspace member has no registry version, so
+                # its `version:` line is not something we can look up.
+                name = ""
+        elif in_metadata:
+            continue  # `__metadata:` holds the lockfile's own version, not a package
+        else:
+            m = re.match(r'^version:\s*"?([^"\s]+)"?\s*$', stripped)
+            if m and name:
+                version = m.group(1)
+    flush()
+    return pins, "berry", ""
+
+
+def parse_pnpm_lock(text):
+    """Pinned [{name, version}] from a pnpm-lock.yaml (v6+ `packages:`/`snapshots:`).
+
+    Returns (pins, note). Only the `packages:` and `snapshots:` sections hold
+    resolved versions - `importers:`/`specifiers:` hold ranges and are skipped.
+    Keys look like `/accepts@1.3.8` (v6), `accepts@1.3.8` (v9) and, on the older
+    v5 layout, `/left-pad/1.3.0`. Peer-dep suffixes and query strings collapse
+    onto the base version; a key whose version part isn't a version (links,
+    directory deps, aliases) is dropped rather than guessed at.
+    """
+    pins, seen, section = [], set(), ""
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw[0].isspace():                      # top-level key
+            section = raw.strip().rstrip(":")
+            continue
+        if section not in ("packages", "snapshots"):
+            continue
+        stripped = raw.strip()
+        if not stripped.endswith(":"):
+            continue
+        name, version = _pnpm_key(_unquote(stripped[:-1]))
+        if not name or not _looks_like_version(version):
+            continue
+        if (name, version) in seen:
+            continue
+        seen.add((name, version))
+        pins.append({"name": name, "version": version})
+    return pins, ""
+
+
+def _looks_like_version(text):
+    """Loose semver-ish test: 1.2.3, 1.2, 1.2.0-beta.1, 2024.2.2 - not 'latest'."""
+    return bool(re.match(r"^\d+(\.[\w.-]+)*$", text or ""))
+
+
+def _pnpm_key(key):
+    """(name, version) from one pnpm `packages:`/`snapshots:` key, or ('', '').
+
+    v6 writes `/accepts@1.3.8` and `/@babel/core@7.0.0`, v9 drops the leading
+    slash, v5 separated with a slash (`/left-pad/1.3.0`). Rather than assume
+    which, the split is the first `@` or `/` (after any scope) that is followed
+    by a digit - that is where a version starts. Peer-dep suffixes (`(peer@1)`,
+    `_peer@2`) and query strings are stripped so aliased copies collapse onto
+    the one version they resolve to. Anything else (git refs, `link:` dirs) has
+    no digit-led version and comes back empty instead of guessed.
+    """
+    body = (key or "").strip()
+    if not body:
+        return "", ""
+    body = body[1:] if body.startswith("/") else body
+    body = body.split("(", 1)[0].split("?", 1)[0]
+    scoped = body.startswith("@")
+    search_from = body.find("/") + 1 if scoped else 0
+    split = -1
+    for i, ch in enumerate(body):
+        if i < search_from or ch not in "@/" or i + 1 >= len(body):
+            continue
+        if body[i + 1].isdigit():
+            split = i
+            break
+    if split == -1:
+        return "", ""
+    name, version = body[:split], body[split + 1:].split("_", 1)[0]
+    if scoped:
+        if "/" not in name:
+            return "", ""  # `@scope` with no package part: nothing to look up
+    elif "@" in name or "/" in name or _looks_like_version(name):
+        # An unscoped name with another `@` in it, or one that is itself a
+        # version, is an alias key (`x@npm:real@1.0.0`, v6 `/1.2.3_real@1`). The
+        # name it shows is not the package on the registry, so skip it rather
+        # than report a verdict about the wrong package.
+        return "", ""
+    return name, version
+
+
+def parse_go_mod(text):
+    """Go directive + requires from a go.mod. Returns (go_version, requires).
+
+    `requires` is [{module, version, indirect}] from single-line `require` lines
+    and `require ( ... )` blocks. `// indirect` is read as a flag, not dropped,
+    so the summary can tell a direct dependency from a transitive one.
+    `exclude`/`replace` lines are not requirements and are ignored.
+    """
+    go_version, requires, seen = "", [], set()
+    in_block = False
+    for raw in text.splitlines():
+        line = raw.split("//", 1)[0].strip()
+        indirect = "// indirect" in raw
+        if not line:
+            continue
+        if in_block:
+            if line == ")":
+                in_block = False
+                continue
+            m = re.match(r"^(\S+)\s+(\S+)", line)
+            if not m:
+                continue
+            mod, version = m.group(1), m.group(2)
+            if mod not in seen:
+                seen.add(mod)
+                requires.append({"module": mod, "version": version, "indirect": indirect})
+            continue
+        if line in ("require", "require ("):
+            in_block = line.endswith("(")
+            continue
+        m = re.match(r"^require\s+(\S+)\s+(\S+)", line)
+        if m:
+            mod, version = m.group(1), m.group(2)
+            if mod not in seen:
+                seen.add(mod)
+                requires.append({"module": mod, "version": version, "indirect": indirect})
+            continue
+        m = re.match(r"^go\s+(\S+)", line)
+        if m and not go_version:
+            go_version = m.group(1)
+    return go_version, requires
+
+
+def parse_cargo_lock(text):
+    """Pinned [{name, version, source}] from a Cargo.lock. Returns (pins, note).
+
+    Uses tomllib when available (Cargo.lock is TOML) and falls back to a
+    line-wise reader of `[[package]]` blocks otherwise, so a runner on an older
+    Python still gets crates.io verdicts.
+    """
+    data, _note = _load_toml(text, "Cargo.lock")
+    if data is not None:
+        out = []
+        for pkg in data.get("package") or []:
+            if not isinstance(pkg, dict):
+                continue
+            name = str(pkg.get("name") or "")
+            version = str(pkg.get("version") or "")
+            if name and version:
+                out.append({"name": name, "version": version,
+                            "source": str(pkg.get("source") or "")})
+        return out, ""
+    return _parse_cargo_lock_lines(text), ""
+
+
+def _parse_cargo_lock_lines(text):
+    out, cur = [], {}
+
+    def flush():
+        if cur.get("name") and cur.get("version"):
+            out.append({"name": cur["name"], "version": cur["version"],
+                        "source": cur.get("source", "")})
+        cur.clear()
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line == "[[package]]":
+            flush()
+            continue
+        m = re.match(r'^(name|version|source)\s*=\s*"([^"]*)"', line)
+        if m:
+            cur[m.group(1)] = m.group(2)
+    flush()
+    return out
+
+
+def npm_deprecated(deps, today, max_lookups=MAX_REGISTRY_LOOKUPS, source="npm registry"):
+    """npm registry verdicts for pinned {name, version} deps (yarn/pnpm locks).
+
+    Deprecation is per-version on the registry, which is what a lockfile pins, so
+    this is the same notice npm prints on install. Unknown stays unknown: a 404
+    or an unreachable registry is a warning row, never a guess.
+    """
+    return _registry_findings(deps, fetch_npm, max_lookups, source, _npm_verdict)
+
+
+def _npm_verdict(data):
+    """(kind, detail) for a deprecated npm release, or None when it looks fine."""
+    msg = str((data or {}).get("deprecated") or "").strip()
+    if msg:
+        return "deprecated package", msg[:120]
+    return None
+
+
+def cratesio_pins(pins):
+    """Only Cargo.lock entries that came from a registry.
+
+    Workspace members carry no `source` at all and git/path deps carry a
+    non-crates.io one; neither has a crates.io record to look up, so claiming a
+    verdict for them would be a guess. They are left out, and the summary says
+    how many were.
+    """
+    return [p for p in pins if "registry+https://github.com/rust-lang/crates.io-index"
+            in (p.get("source") or "")]
+
+
+def crates_yanked(deps, today, max_lookups=MAX_REGISTRY_LOOKUPS):
+    """crates.io verdicts for pinned Cargo.lock deps. Yanked = error-level."""
+    return _registry_findings(deps, fetch_crates, max_lookups, "crates.io", _crate_verdict)
+
+
+def _crate_verdict(data):
+    yanked = bool((data or {}).get("yanked"))
+    if yanked:
+        reason = str((data or {}).get("yanked_reason") or "").strip()
+        return "yanked package", ("version yanked on crates.io: " + reason)[:120] if reason \
+            else "version yanked on crates.io"
+    return None
+
+
+def _registry_findings(deps, fetch, max_lookups, source, verdict):
+    """Shared per-package registry loop: dedupe, cap, and honest unknowns.
+
+    Pins are deduped before any HTTP (a lockfile repeats one version across many
+    dependents), so each (name, version) costs at most one request. One package
+    failing (404, 5xx) is a warning row and the run carries on; the registry
+    being unreachable stops the loop with a single note - same shape as the PyPI
+    path, so the summary reads alike whichever lockfile you point at.
+    """
+    findings = []
+    unique = {}
+    for dep in deps:
+        unique[(dep["name"].lower(), dep["version"])] = dep
+    ordered = [unique[key] for key in sorted(unique)]
+    if len(ordered) > max_lookups:
+        findings.append({"kind": "note", "item": f"{source} lookup limit", "state": "unknown",
+                         "detail": f"{len(ordered)} pins in the lockfile, only the first "
+                                   f"{max_lookups} were looked up on {source}"})
+    checked = requests = 0
+    for dep in ordered[:max_lookups]:
+        name, version = dep["name"], dep["version"]  # the lockfile's own spelling, not the dedupe key
+        requests += 1
+        try:
+            data = fetch(name, version)
+        except urllib.error.HTTPError as exc:
+            why = (f"no such version on {source}" if exc.code == 404
+                   else f"{source} returned HTTP {exc.code} - no verdict")
+            findings.append({"kind": "unknown package", "item": f"{name}@{version}",
+                             "state": "unknown", "detail": why,
+                             "version": version, "eol": None, "source": source})
+            continue
+        except (urllib.error.URLError, TimeoutError, OSError):
+            findings.append({"kind": "note", "item": source, "state": "unknown",
+                             "detail": f"{source} unreachable right now - no package verdicts"})
+            return findings
+        checked += 1
+        found = verdict(data)
+        if found:
+            kind, detail = found
+            findings.append({"kind": kind, "item": f"{name}@{version}", "state": "past",
+                             "detail": detail, "version": version, "eol": None, "source": source})
+    if checked and not any(f["state"] == "past" for f in findings):
+        findings.append({"kind": "note", "item": f"{checked} packages checked", "state": "ok",
+                         "detail": f"no deprecated or yanked releases on {source}"})
+    return findings
+
+
+def check_go_mod(go_version, requires, today, warn_days, max_rows=MAX_GO_MODULE_ROWS):
+    """go.mod findings: the `go` directive gets a real verdict, modules don't.
+
+    endoflife.date tracks the Go toolchain, not individual modules, so requires
+    are listed as informational rows (state "info", never failing) and the
+    README says exactly that. Claiming a per-module EOL we don't have would be
+    worse than saying nothing.
+    """
+    findings = []
+    if go_version:
+        major = ".".join(re.findall(r"\d+", go_version)[:2]) or major_of(go_version)
+        try:
+            cycles = fetch_cycles("go")
+        except (urllib.error.URLError, TimeoutError, OSError):
+            findings.append({"kind": "note", "item": f"go {go_version}", "state": "unknown",
+                             "detail": "endoflife.date unreachable right now - no Go verdict"})
+            cycles = None
+        if cycles is not None:
+            if not isinstance(cycles, list):
+                cycles = []
+            cycle = cycle_for(cycles, major)
+            if cycle is None:
+                findings.append({"kind": "note", "item": f"go {go_version}", "state": "unknown",
+                                 "detail": f"no endoflife.date cycle matches '{major or go_version}'"})
+            else:
+                state, d = eol_status(cycle, today)
+                detail = _eol_detail(state, d, today, warn_days)
+                if detail is None and state == "unknown":
+                    detail = "no published end-of-life date yet"
+                if detail is not None:
+                    findings.append({"kind": f"go {major}", "item": f"go.mod: go {go_version}",
+                                     "state": state, "version": go_version, "eol": d,
+                                     "detail": detail, "source": "endoflife.date"})
+    listed = [r for r in requires if not r.get("indirect")] or requires
+    for req in listed[:max_rows]:
+        findings.append({"kind": "go module", "item": f"{req['module']}@{req['version']}",
+                         "state": "info", "version": req["version"], "eol": None,
+                         "detail": "listed for reference: no public per-module Go end-of-life data",
+                         "source": "go.mod"})
+    if len(listed) > max_rows:
+        findings.append({"kind": "note", "item": "go.mod requires", "state": "unknown",
+                         "detail": f"{len(listed)} requires, only the first {max_rows} are listed"})
+    return findings
+
+
 def pypi_deprecation(data):
     """Deprecation classifier PyPI itself uses, or ''. 'Private ::' is excluded."""
+
+
     for classifier in ((data or {}).get("info") or {}).get("classifiers") or []:
         text = str(classifier)
         if text.startswith("Private ::"):
@@ -478,7 +998,8 @@ def _days_left(finding, today):
 
 
 def analyze(lock, runtime, engines_spec, warn_days, today, python_deps=None,
-            python_unpinned=0, docker_bases=None, lockfile=""):
+            python_unpinned=0, docker_bases=None, lockfile="", npm_pins=None,
+            cargo_pins=None, gomod=None):
     findings = []
     kind = lockfile_kind(lockfile)
     if kind in ("", "npm"):
@@ -492,6 +1013,22 @@ def analyze(lock, runtime, engines_spec, warn_days, today, python_deps=None,
             findings.append({"kind": "note", "item": "lockfile v1", "state": "unknown",
                              "detail": "no deprecation info in v1 locks; "
                                        "run npm install on npm 7+ to upgrade the lock"})
+    if npm_pins:
+        # yarn.lock and pnpm-lock.yaml resolve npm packages, so the verdict comes
+        # from the same registry a package-lock.json would have been checked against.
+        findings.extend(npm_deprecated(npm_pins, today))
+    if cargo_pins:
+        registry = cratesio_pins(cargo_pins)
+        skipped = len(cargo_pins) - len(registry)
+        if skipped:
+            findings.append({"kind": "note", "item": f"{skipped} non-crates.io packages",
+                             "state": "unknown",
+                             "detail": "workspace members and git/path deps have no crates.io "
+                                       "record, so they are not checked"})
+        if registry:
+            findings.extend(crates_yanked(registry, today))
+    if gomod:
+        findings.extend(check_go_mod(gomod[0], gomod[1], today, warn_days))
     if python_deps is not None:
         if python_unpinned:
             findings.append({"kind": "note", "item": f"{python_unpinned} unpinned dependencies",
@@ -556,7 +1093,8 @@ def render(findings, today=None):
         lines.append("| Result | Item | Detail |")
         lines.append("| --- | --- | --- |")
         for f in findings:
-            mark = {"past": "❌", "soon": "⚠️", "unknown": "ℹ️", "ok": "✅"}[f["state"]]
+            mark = {"past": "❌", "soon": "⚠️", "unknown": "ℹ️", "ok": "✅",
+                    "info": "·"}[f["state"]]
             lines.append(f"| {mark} {f['state']} | {_cell(f['kind'])} `{_cell(f['item'])}` "
                          f"| {_cell(f['detail'])} |")
     detail = [f for f in findings if f.get("source")]
@@ -588,6 +1126,7 @@ def main():
     kind = lockfile_kind(lockfile)
     lock, notes = {}, []
     python_deps, python_unpinned, docker_bases = None, 0, []
+    npm_pins, cargo_pins, gomod = None, None, None
 
     if kind == "dockerfile":
         try:
@@ -599,6 +1138,24 @@ def main():
     else:
         if kind in PYTHON_KINDS:
             python_deps, python_unpinned, note = parse_python_lockfile(lockfile)
+            if note:
+                notes.append(note)
+        elif kind in TEXT_KINDS:
+            try:
+                with open(lockfile, encoding="utf-8") as f:
+                    text = f.read()
+            except OSError as exc:
+                print(f"::error::cannot read {lockfile}: {exc}")
+                return 2
+            if kind == "yarn":
+                npm_pins, _flavour, note = parse_yarn_lock(text)
+            elif kind == "pnpm":
+                npm_pins, note = parse_pnpm_lock(text)
+            elif kind == "cargo":
+                cargo_pins, note = parse_cargo_lock(text)
+            else:
+                gomod = parse_go_mod(text)
+                note = ""
             if note:
                 notes.append(note)
         else:
@@ -623,7 +1180,8 @@ def main():
                 for note in notes]
     findings += analyze(lock, runtime, "", warn_days, date.today(), python_deps=python_deps,
                         python_unpinned=python_unpinned, docker_bases=docker_bases,
-                        lockfile=lockfile)
+                        lockfile=lockfile, npm_pins=npm_pins, cargo_pins=cargo_pins,
+                        gomod=gomod)
 
     failing = sum(1 for f in findings if f["state"] == "past")
     warnings = sum(1 for f in findings if f["state"] == "soon")

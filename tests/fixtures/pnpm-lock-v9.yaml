@@ -1,0 +1,38 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      left-pad:
+        specifier: ^1.3.0
+        version: 1.3.0
+
+packages:
+
+  '@babel/core@7.24.0':
+    resolution: {integrity: sha512-QG+FrEg0YyDbCAK1vKb9svwtF5IeNm9h77dKu8Ip8Re55xZV8I+BLgBgF+I/Bk1j}
+    engines: {node: '>=6.9.0'}
+
+  left-pad@1.3.0:
+    resolution: {integrity: sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==}
+
+  fresh@0.5.2:
+    resolution: {integrity: sha512-zJ2mQYM18rEFOudeV4GShTGIQ7RbzA7ozbU9I/XBpm7kqgMywgmylMwXHxZJmkVoYkna9d2pVXVXPdYTP9ej8Q==}
+
+  my-app@link:.:
+    resolution: directory
+
+snapshots:
+
+  '@babel/core@7.24.0':
+    dependencies:
+      '@babel/parser': 7.24.0
+
+  left-pad@1.3.0: {}
+
+  fresh@0.5.2: {}
