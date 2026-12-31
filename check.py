@@ -29,7 +29,12 @@ Dockerfile (`Dockerfile` next to the lockfile, or point `lockfile` at one):
     against endoflife.date cycles. Anything we can't match is skipped silently.
 
 The runtime cycle (node or python) is checked against the public
-endoflife.date API, with attribution.
+endoflife.date API, with attribution. The version checked comes from the most
+exact declaration the repo has - .nvmrc, .node-version or .python-version first,
+then package.json `engines`, then pyproject.toml `requires-python` - and the
+finding names the file it came from. A range is checked at its lower bound and
+says so; a spec that names no version we can place on a cycle ('lts/*', '>=3') is
+reported as unknown rather than guessed at.
 
 Writes markdown tables to $GITHUB_STEP_SUMMARY, counts to $GITHUB_OUTPUT,
 and exits per the fail-on input (default: never break your build).
@@ -54,12 +59,30 @@ NPM_API = "https://registry.npmjs.org/{name}/{version}"
 CRATES_API = "https://crates.io/api/v1/crates/{name}/{version}"
 ATTRIBUTION = ("Runtime and base-image end-of-life dates provided by endoflife.date; "
                "package status from PyPI (pypi.org), the npm registry and crates.io")
-UA = {"User-Agent": "eol-watch-action/1.2 (github.com/kimoribot/eol-watch-action)"}
+UA = {"User-Agent": "eol-watch-action/1.4 (github.com/kimoribot/eol-watch-action)"}
 
 # Cap registry lookups per run so a huge lockfile can't stall a CI job. When a
 # lockfile has more pins than this, the summary says so instead of going quiet.
 MAX_PYPI_LOOKUPS = 100
 MAX_REGISTRY_LOOKUPS = 100
+
+# endoflife.date lookups per run. Each product is asked once and cached, so this
+# only bites on a run that checks a lot of products at once; when it does, the
+# summary says so rather than going quiet.
+MAX_RUNTIME_LOOKUPS = 10
+
+# Files that pin an exact runtime version, per endoflife.date product, best first.
+# `.nvmrc`/`.node-version`/`.python-version` hold one version each, so they beat a
+# range in package.json `engines` or pyproject `requires-python`.
+RUNTIME_PINFILES = {
+    "node": (".nvmrc", ".node-version"),
+    "python": (".python-version",),
+}
+
+# endoflife.date answers, product -> cycles, for the current run. One analyze()
+# call is one run: each product is asked once, and the lookup cap is counted here.
+_CYCLE_CACHE = {}
+_CYCLE_LOOKUPS = [0]
 
 # go.mod requires are listed without a verdict (nothing publishes per-module Go
 # EOL dates), so they are capped far lower: they are a reading list, not findings.
@@ -999,7 +1022,15 @@ def _days_left(finding, today):
 
 def analyze(lock, runtime, engines_spec, warn_days, today, python_deps=None,
             python_unpinned=0, docker_bases=None, lockfile="", npm_pins=None,
-            cargo_pins=None, gomod=None):
+            cargo_pins=None, gomod=None, root=None, runtime_products=None):
+    """All findings for one run.
+
+    `root` is the folder the repo's own files (package.json, pyproject.toml,
+    .nvmrc, .python-version) are read from; it defaults to the lockfile's folder.
+    `runtime_products` overrides which runtimes are checked - by default the ones
+    the repo declares itself, so a Node repo gets no Python verdict either way.
+    """
+    reset_cycle_cache()
     findings = []
     kind = lockfile_kind(lockfile)
     if kind in ("", "npm"):
@@ -1039,44 +1070,434 @@ def analyze(lock, runtime, engines_spec, warn_days, today, python_deps=None,
             findings.extend(check_python_packages(python_deps, today))
     if docker_bases:
         findings.extend(check_dockerfile_bases(docker_bases, today, warn_days))
-    if kind in ("", "npm") or runtime:
-        findings.extend(_runtime_findings(lock, runtime, engines_spec, warn_days, today))
+    root = root or (os.path.dirname(lockfile) or ".")
+    if runtime_products is None:
+        runtime_products = [runtime] if runtime else declared_products(lock, root)
+    for product in runtime_products:
+        specs, notes = runtime_specs(product, lock, engines_spec if runtime else "", root)
+        if not specs and not notes:
+            findings.append({"kind": "note", "item": product, "state": "unknown",
+                             "detail": f"nothing in this repo declares a {product} version "
+                                       "(no .nvmrc/.node-version/.python-version, package.json "
+                                       "engines or pyproject.toml requires-python) - no verdict"})
+            continue
+        findings.extend(check_runtime(product, specs, today, warn_days, notes))
     return findings
 
 
-def _runtime_findings(lock, runtime, engines_spec, warn_days, today):
-    findings = []
-    product, spec = (runtime or "", engines_spec or "")
-    if not product:
-        product, spec = runtime_from_engines(lock)
-    if not product:
-        return findings
-    major = major_of(spec)
+def declared_products(lock, root):
+    """Which runtimes this repo declares, in check order.
+
+    Only products with something to read are checked: a Node repo gets no
+    'unknown' row about Python, and vice versa. That is the same rule the
+    base-image check follows - no basis for a verdict means no row at all.
+    """
+    return [p for p in ("node", "python") if runtime_specs(p, lock, "", root)[0]]
+
+
+# ---------------------------------------------------------------------------
+# Runtime version pins (Node.js and Python) - v1.4
+#
+# A repo can declare its runtime in more than one place and they do not always
+# agree, so every place we understand is read, the most exact one wins, and the
+# finding says which file the verdict came from. A spec we cannot name honestly
+# (`lts/*`, a bare upper bound) is reported as unknown instead of guessed at, and
+# a range is checked at its lower bound with a caveat that says exactly that.
+
+
+# LTS codenames we can name from offline knowledge. An unknown codename is
+# reported as unknown rather than mapped to a guess.
+NODE_LTS_CODENAMES = {
+    "hydrogen": "18",
+    "iron": "20",
+    "jod": "22",
+}
+
+
+def reset_cycle_cache():
+    """Forget this run's endoflife.date lookups. main() and the tests call this."""
+    _CYCLE_CACHE.clear()
+    _CYCLE_LOOKUPS[0] = 0
+
+
+def cycles_for(product):
+    """(cycles, note) from endoflife.date, asked at most once per product per run.
+
+    Never raises: a failed lookup comes back as (None, note) so the caller can say
+    "could not check" instead of breaking the build. `note` explains a None -
+    'unreachable' for a network failure, 'no data' for a bad response, or a
+    sentence when MAX_RUNTIME_LOOKUPS was already spent.
+    """
+    if product in _CYCLE_CACHE:
+        return _CYCLE_CACHE[product], ""
+    if _CYCLE_LOOKUPS[0] >= MAX_RUNTIME_LOOKUPS:
+        return None, (f"only {MAX_RUNTIME_LOOKUPS} endoflife.date lookups are made per run, "
+                      f"and they are spent - '{product}' was not checked")
+    _CYCLE_LOOKUPS[0] += 1
     try:
         cycles = fetch_cycles(product)
     except (urllib.error.URLError, TimeoutError, OSError):
-        findings.append({"kind": "note", "item": f"{product} {spec}", "state": "unknown",
-                         "detail": "endoflife.date unreachable right now - no runtime verdict"})
-        return findings
+        return None, "unreachable"
     if not isinstance(cycles, list):
+        return None, "no data"
+    _CYCLE_CACHE[product] = cycles
+    return cycles, ""
+
+
+def _split_unions(spec):
+    """['>=14 <16', '>=18'] - a spec is a union of AND-clauses."""
+    return [p.strip() for p in re.split(r"\|\|", (spec or "").strip()) if p.strip()]
+
+
+def _bounds_are_one_cycle(floor, ceiling):
+    """True when a range cannot leave the cycle it starts in."""
+    return floor is not None and ceiling is not None and ceiling == floor
+
+
+# One comparator-and-version, and a whole AND-clause made of them. Anything that
+# does not match these is unreadable, and unreadable is reported as unknown.
+_NODE_ONE = r"(?:(?:>=|<=|>|<|\^|~|=)\s*)?v?\d+(?:\.[0-9xX*]+)*"
+_NODE_CLAUSE = re.compile(
+    rf"(?:{_NODE_ONE}[ ,]*)+|(?:v?\d+(?:\.\d+)*)[ ,]+-[ ,]+v?\d+(?:\.\d+)*")
+_NODE_COMP = re.compile(r"(>=|<=|>|<|\^|~|=)?\s*(v?\d+(?:\.[0-9xX*]+)*)")
+_PY_ONE = r"(?:(?:===|==|~=|!=|<=|>=|<|>|\^)\s*)?v?\d+(?:\.\d+|\.\*)*(?:\.?(?:a|b|rc|dev|post)\d+)*"
+_PY_CLAUSE = re.compile(rf"(?:{_PY_ONE}[ ,]*)+")
+_PY_COMP = re.compile(r"(===|==|~=|!=|<=|>=|<|>|\^)?\s*(v?\d+(?:\.\d+|\.\*)*"
+                      r"(?:\.?(?:a|b|rc|dev|post)\d+)*)")
+
+
+def node_cycle_of(spec):
+    """(cycle, caveat) naming the endoflife.date Node cycle a spec pins to.
+
+    cycle is '' when the spec cannot be named honestly: 'lts/*' follows whichever
+    release is LTS right now, and an upper bound alone ('<20') could be any older
+    release. A range that spans several majors is checked at its lower bound and
+    the caveat says so - that is the honest limit of reading a range offline.
+    """
+    s = re.sub(r"\s+", " ", (spec or "").strip().lower()).strip(" =")
+    if not s:
+        return "", "nothing is pinned"
+    if s in ("*", "x", "any", "latest", "current", "node", "*.*.*"):
+        return "", f"'{spec}' names no particular version"
+    m = re.fullmatch(r"lts[/:]?([\w*]*)", s)
+    if m:
+        codename = m.group(1)
+        if not codename or codename == "*":
+            return "", f"'{spec}' follows whichever release is LTS right now, which offline we cannot know"
+        cycle = NODE_LTS_CODENAMES.get(codename)
+        if cycle:
+            return cycle, f"'{spec}' is Node {cycle}"
+        return "", f"LTS codename '{codename}' is not one we know, so there is no cycle to look up"
+
+    floors, ceilings = [], []
+    for part in _split_unions(s):
+        bounds = _node_clause(part)
+        if bounds is None:
+            return "", f"'{spec}' is not a Node version range we can read"
+        floor, ceiling = bounds
+        if floor is not None:
+            floors.append(floor)
+        if ceiling is not None:
+            ceilings.append(ceiling)
+    if not floors:
+        return "", f"'{spec}' has no lower bound, so it could be any older release"
+    low = min(floors)  # a union can run as low as its lowest alternative
+    high = max(ceilings) if ceilings else None
+    if _bounds_are_one_cycle(low, high):
+        return str(low), ""
+    return str(low), f"'{spec}' is checked at its lower bound, {low}.x"
+
+
+def _node_clause(part):
+    """(floor, ceiling) majors for one AND-clause, or None if unreadable."""
+    if not _NODE_CLAUSE.fullmatch(part):
+        return None
+    hyphen = re.fullmatch(r"(v?\d+(?:\.\d+)*)\s+-\s+(v?\d+(?:\.\d+)*)", part)
+    if hyphen:  # npm's "16 - 18" means >=16 <=18
+        return _node_major(hyphen.group(1)), _node_major(hyphen.group(2))
+    floor, ceiling = None, None
+    for op, ver in _NODE_COMP.findall(part):
+        major = _node_major(ver)
+        if major is None:
+            return None
+        if op in ("<", "<="):
+            limit = major - 1 if op == "<" else major
+            ceiling = limit if ceiling is None else min(ceiling, limit)
+        elif op == ">":
+            floor = major + 1 if floor is None else max(floor, major + 1)
+        elif op in ("^", "~"):
+            # ^22.0.0 is >=22 <23 and ~22.1.0 is >=22.1 <22.2: both stay in 22.x
+            floor = major if floor is None else max(floor, major)
+            ceiling = major if ceiling is None else min(ceiling, major)
+        else:  # bare, "=", or ">="
+            floor = major if floor is None else max(floor, major)
+            if op in ("", "="):
+                ceiling = major if ceiling is None else min(ceiling, major)
+    return floor, ceiling
+
+
+def _node_major(ver):
+    """The major of a Node version token, or None when it is not a plain number."""
+    m = re.fullmatch(r"v?(\d+)(?:\.[0-9xX*]+)*", ver)
+    return int(m.group(1)) if m else None
+
+
+def python_cycle_of(spec):
+    """(cycle, caveat) naming the endoflife.date Python cycle a PEP 440 spec pins to.
+
+    endoflife.date's Python cycles are major.minor ('3.12'), so that is what we
+    name, and a spec that names no minor release ('>=3') is unknown rather than
+    rounded up. A range spanning several minors is checked at its lower bound,
+    caveat included.
+    """
+    s = (spec or "").split("#")[0].strip()
+    if not s:
+        return "", "nothing is pinned"
+    floors, ceilings = [], []
+    for part in _split_unions(s):
+        bounds = _python_clause(part)
+        if isinstance(bounds, str):
+            return "", f"'{spec}': {bounds}"
+        if bounds is None:
+            return "", f"'{spec}' is not a Python version specifier we can read"
+        floor, ceiling = bounds
+        if floor is not None:
+            floors.append(floor)
+        if ceiling is not None:
+            ceilings.append(ceiling)
+    if not floors:
+        return "", f"'{spec}' has no lower bound, so it could be any older release"
+    low = min(floors)
+    high = max(ceilings) if ceilings else None
+    cycle = f"{low[0]}.{low[1]}"
+    if _bounds_are_one_cycle(low, high):
+        return cycle, ""
+    return cycle, f"'{spec}' is checked at its lower bound, {cycle}"
+
+
+def _python_clause(part):
+    """(floor, ceiling) (major, minor) bounds for one AND-clause.
+
+    None when the clause is unreadable, a str when it is readable but names no
+    cycle we can name (that string is the honest reason to show the user).
+    """
+    if not _PY_CLAUSE.fullmatch(part):
+        return None
+    floor, ceiling = None, None
+    for op, ver in _PY_COMP.findall(part):
+        if op == "!=":
+            return "an exclusion ('!=') does not say which version runs"
+        if op == "===":
+            return "'===' is not a version we can place on a cycle"
+        key = _python_key(ver)
+        if key is None:
+            return "it names no exact major.minor for endoflife.date's Python cycles"
+        if op in ("<", "<="):
+            limit = (key[0], key[1] - 1) if op == "<" else key
+            ceiling = limit if ceiling is None else min(ceiling, limit)
+        elif op == ">":
+            limit = (key[0], key[1] + 1)
+            floor = limit if floor is None else max(floor, limit)
+        elif op == "^":
+            # ^3.9 is >=3.9,<4.0: it can run on any later 3.x, so only the floor
+            # is known and the verdict has to be labelled a lower bound.
+            floor = key if floor is None else max(floor, key)
+        elif op == "~=":
+            # ~=3.9 is >=3.9,<3.10: one minor release, so both bounds are known
+            floor = key if floor is None else max(floor, key)
+            ceiling = key if ceiling is None else min(ceiling, key)
+        else:  # bare, "==", or ">="
+            floor = key if floor is None else max(floor, key)
+            if op in ("", "=="):
+                ceiling = key if ceiling is None else min(ceiling, key)
+    return floor, ceiling
+
+
+def _python_key(ver):
+    """(major, minor) of a PEP 440 release, or None when it names no minor."""
+    m = re.fullmatch(r"v?(\d+)\.(\d+)(?:\.\d+)?(?:\.?(?:a|b|rc|dev|post)\d+)*", ver)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def cycle_of(product, spec):
+    """(cycle, caveat) for a spec, dispatched on the endoflife.date product."""
+    if product == "node":
+        return node_cycle_of(spec)
+    if product == "python":
+        return python_cycle_of(spec)
+    return "", f"eol-watch does not know how to read a {product} version specifier"
+
+
+def read_version_file(path):
+    """(version, note) pinned by a `.nvmrc`/`.node-version`/`.python-version` file.
+
+    One version per line, comments allowed. A `.python-version` can list several
+    (pyenv writes them newest-first) and nvmrc files can too; the first line is
+    what the version manager selects, and the note says how many there are rather
+    than pretending the others do not exist. A missing file is not an error: it
+    just pins nothing.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return "", ""
+    versions = [line.split("#")[0].strip() for line in text.splitlines()]
+    versions = [v for v in versions if v]
+    if not versions:
+        return "", ""
+    note = ""
+    if len(versions) > 1:
+        note = (f"{os.path.basename(path)} lists {len(versions)} versions "
+                f"({', '.join(versions[:3])}); the first line is what the version manager selects")
+    return versions[0], note
+
+
+def runtime_pinfiles(product, root):
+    """[(spec, where)] and [note] for the exact-pin files of one product, best first."""
+    out, notes = [], []
+    for name in RUNTIME_PINFILES.get(product, ()):
+        path = os.path.join(root or ".", name)
+        if not os.path.isfile(path):
+            continue
+        version, note = read_version_file(path)
+        if version:
+            out.append((version, name))
+        if note:
+            notes.append(note)
+    return out, notes
+
+
+def pyproject_requires_python(path):
+    """The `requires-python` a pyproject.toml declares, or '' (PEP 621)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return ""
+    data, _note = _load_toml(text, "pyproject.toml")
+    if not isinstance(data, dict):
+        return ""
+    project = data.get("project")
+    if isinstance(project, dict):
+        spec = project.get("requires-python")
+        if spec:
+            return str(spec)
+    return ""
+
+
+def package_json_engines(path):
+    """(node_spec, python_spec) from a package.json `engines` field. '' if absent.
+
+    package-lock.json mirrors this in its root package entry, which is how the npm
+    path already read it; reading the manifest directly means the check works
+    whatever lockfile was pointed at.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return "", ""
+    engines = data.get("engines") if isinstance(data, dict) else None
+    if not isinstance(engines, dict):
+        return "", ""
+    return str(engines.get("node") or ""), str(engines.get("python") or "")
+
+
+def runtime_specs(product, lock, engines_spec, root):
+    """([spec, where] declarations, [note]) for one product's version, best first.
+
+    Exact pin files (.nvmrc, .node-version, .python-version) come first because
+    they name one version; a range in package.json `engines` or pyproject
+    `requires-python` is weaker evidence and is listed after it.
+    """
+    root = root or "."
+    specs, notes = runtime_pinfiles(product, root)
+    if engines_spec:
+        specs.append((engines_spec, f"{product} version given as an input"))
+    node_engine, python_engine = package_json_engines(os.path.join(root, "package.json"))
+    lock_product, lock_spec = runtime_from_engines(lock)
+    if product == "node":
+        declared = node_engine or (lock_spec if lock_product == "node" else "")
+        if declared:
+            specs.append((declared, "package.json engines.node"))
+    elif product == "python":
+        declared = pyproject_requires_python(os.path.join(root, "pyproject.toml"))
+        where = "pyproject.toml requires-python"
+        if not declared:
+            declared = python_engine or (lock_spec if lock_product == "python" else "")
+            where = "package.json engines.python"
+        if declared:
+            specs.append((declared, where))
+    return specs, notes
+
+
+def check_runtime(product, specs, today, warn_days, notes=()):
+    """endoflife.date verdict for one runtime, from its most exact declaration.
+
+    One verdict is issued per product - from the best pin we can name - and any
+    other declaration pointing at a different cycle is listed alongside it rather
+    than dropped, so a repo whose .nvmrc and engines field disagree shows both.
+    """
+    findings = [{"kind": "note", "item": f"{product} version file", "state": "unknown",
+                 "detail": note} for note in notes]
+    named = []
+    for spec, where in specs:
+        cycle_id, caveat = cycle_of(product, spec)
+        if not cycle_id:
+            findings.append({"kind": "note", "item": f"{product} ({where})", "state": "unknown",
+                             "detail": f"'{spec}': {caveat}"})
+        else:
+            named.append((cycle_id, spec, where, caveat))
+    if not named:
         return findings
-    cycle = cycle_for(cycles, major) if major else None
+
+    cycles, note = cycles_for(product)
+    if cycles is None:
+        if note == "unreachable":
+            detail = f"could not check (network): endoflife.date unreachable right now - no {product} verdict"
+        elif note:
+            detail = f"could not check {product}: {note}"
+        else:
+            detail = f"no endoflife.date data for {product}"
+        findings.append({"kind": "note", "item": f"{product} {cycle_label(named[0][0])}",
+                         "state": "unknown", "detail": detail})
+        return findings
+
+    cycle_id, spec, where, caveat = named[0]
+    cycle = cycle_for(cycles, cycle_id)
     if cycle is None:
-        findings.append({"kind": "note", "item": f"{product} {spec}", "state": "unknown",
-                         "detail": f"no endoflife.date cycle matches '{major or spec}'"})
+        findings.append({"kind": "note", "item": f"{product} ({where})", "state": "unknown",
+                         "detail": f"no endoflife.date cycle matches '{cycle_id}'"})
         return findings
     state, d = eol_status(cycle, today)
-    base = {"kind": f"{product} {major}.x", "item": f"engines: {spec}", "version": major,
-            "eol": d, "source": "endoflife.date"}
-    if state == "past":
-        findings.append({**base, "state": "past",
-                         "detail": f"end of life {d}" + (f" ({(today - d).days} days ago)" if d else "")})
-    elif state == "soon" and d <= today + timedelta(days=warn_days):
-        findings.append({**base, "state": "soon",
-                         "detail": f"end of life {d} (in {(d - today).days} days)"})
-    elif state == "unknown":
-        findings.append({**base, "state": "unknown", "detail": "no published end-of-life date yet"})
+    detail = _eol_detail(state, d, today, warn_days)
+    if detail is None and state == "unknown":
+        detail = "no published end-of-life date yet"
+    if detail is not None:
+        if caveat:
+            detail = f"{detail} - {caveat}"
+        findings.append({"kind": f"{product} {cycle_label(cycle_id)}", "item": f"{where}: {spec}",
+                         "state": state, "version": cycle_id, "eol": d,
+                         "detail": detail, "source": "endoflife.date"})
+    for other_id, other_spec, other_where, _caveat in named[1:]:
+        if other_id == cycle_id:
+            continue
+        findings.append({"kind": "note", "item": f"{product} ({other_where})", "state": "info",
+                         "detail": f"'{other_spec}' also declares {product} {cycle_label(other_id)}; "
+                                   f"the verdict above is from the more exact pin"})
     return findings
+
+
+def cycle_label(cycle_id):
+    """How a cycle reads in the summary: 'node 16.x', 'python 3.12'.
+
+    A major-only cycle gets the '.x' so it reads as a range the way Node versions
+    are written; endoflife.date's Python cycles are already major.minor.
+    """
+    return f"{cycle_id}.x" if "." not in cycle_id else cycle_id
 
 
 def _cell(text):

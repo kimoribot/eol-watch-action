@@ -562,5 +562,323 @@ def test_render_handles_info_state():
     assert "· info" in out
 
 
+# ---------------------------------------------------------------------------
+# runtime EOL checks: Node.js and Python (v1.4)
+#
+# endoflife.date's real answers for the cycles these tests name, so the fixtures
+# say the same thing the live API would. No test here touches the network.
+
+RUNTIME_CYCLES = {
+    "node": [
+        {"cycle": "18", "eol": "2025-04-30"},     # long past
+        {"cycle": "20", "eol": "2026-04-30"},     # just past
+        {"cycle": "22", "eol": "2027-04-30"},     # ~4 months out from TODAY
+        {"cycle": "24", "eol": "2028-04-30"},     # comfortably supported
+        {"cycle": "25", "eol": False},            # in support, no date yet
+    ],
+    "python": [
+        {"cycle": "3.8", "eol": "2024-10-07"},    # long past
+        {"cycle": "3.9", "eol": "2026-10-31"},    # just past
+        {"cycle": "3.12", "eol": "2028-10-02"},   # comfortably supported
+        {"cycle": "3.14", "eol": False},          # in support, no date yet
+    ],
+}
+
+
+def stub_cycles(monkeypatch):
+    """Stand in for endoflife.date, and count what was actually asked."""
+    asked = []
+
+    def fake(product, timeout=15):
+        asked.append(product)
+        return RUNTIME_CYCLES[product]
+    monkeypatch.setattr(check, "fetch_cycles", fake)
+    return asked
+
+
+def make_repo(tmp, files):
+    """Write {name: contents} into a throwaway repo dir and return that dir."""
+    for name, contents in files.items():
+        path = os.path.join(tmp, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(contents)
+    return tmp
+
+
+def npm_lock(engines_node=None):
+    root = {"name": "demo"}
+    if engines_node:
+        root["engines"] = {"node": engines_node}
+    return {"lockfileVersion": 3, "packages": {"": root}}
+
+
+def test_node_plain_versions_are_exact():
+    for spec in ("18", "18.x", "18.19.0", "v18", "=18", "18.19"):
+        cycle, caveat = check.node_cycle_of(spec)
+        assert cycle == "18", spec
+        assert caveat == "", spec  # an exact version needs no caveat
+
+
+def test_node_ranges_are_checked_at_the_lower_bound():
+    cycle, caveat = check.node_cycle_of(">=18")
+    assert cycle == "18" and "lower bound" in caveat
+    cycle, caveat = check.node_cycle_of("^22.0.0")
+    assert cycle == "22" and caveat == ""  # ^22.0.0 cannot run outside 22.x
+    cycle, caveat = check.node_cycle_of("~20.1.2")
+    assert cycle == "20" and caveat == ""
+    cycle, caveat = check.node_cycle_of(">=18 <19")
+    assert cycle == "18" and caveat == ""  # the range cannot leave 18.x
+    cycle, caveat = check.node_cycle_of(">=14 <16 || >=18")
+    assert cycle == "14" and "lower bound" in caveat  # a union runs as low as its lowest arm
+    cycle, caveat = check.node_cycle_of("16 - 18")
+    assert cycle == "16" and "lower bound" in caveat
+
+
+def test_node_specs_that_cannot_be_named_stay_unknown():
+    assert check.node_cycle_of("lts/*")[0] == ""
+    assert "LTS" in check.node_cycle_of("lts/*")[1]
+    assert check.node_cycle_of("lts/hydrogen") == ("18", "'lts/hydrogen' is Node 18")
+    assert check.node_cycle_of("lts/iron")[0] == "20"
+    # a codename we don't know is unknown, not a guess at the newest LTS
+    assert check.node_cycle_of("lts/nautilus")[0] == ""
+    assert check.node_cycle_of("<20")[0] == "" and "no lower bound" in check.node_cycle_of("<20")[1]
+    for garbage in ("garbage", "lts/-1", ">=18 <19.0.0-rc", "*", ""):
+        assert check.node_cycle_of(garbage)[0] == "", garbage
+
+
+def test_python_requires_python_specifiers():
+    assert check.python_cycle_of(">=3.9") == ("3.9", "'>=3.9' is checked at its lower bound, 3.9")
+    assert check.python_cycle_of(">=3.9,<3.13")[0] == "3.9"
+    assert check.python_cycle_of("==3.12.1") == ("3.12", "")
+    assert check.python_cycle_of("3.12") == ("3.12", "")        # how .python-version pins
+    assert check.python_cycle_of("3.12.1") == ("3.12", "")
+    assert check.python_cycle_of("~=3.9") == ("3.9", "")        # ~=3.9 is >=3.9,<3.10
+    assert check.python_cycle_of(">=3.9 <4.0")[0] == "3.9"
+
+
+def test_python_specs_that_cannot_be_named_stay_unknown():
+    # endoflife.date's Python cycles are major.minor, so ">=3" names nothing
+    assert check.python_cycle_of(">=3")[0] == ""
+    assert check.python_cycle_of("3.*")[0] == ""
+    assert check.python_cycle_of("!=3.9.5")[0] == ""
+    assert check.python_cycle_of(">=2.7, !=3.0.*")[0] == ""
+    assert check.python_cycle_of("<3.13")[0] == ""
+    for garbage in ("garbage", "", ">=3.9,<<3.13", "===3.12"):
+        assert check.python_cycle_of(garbage)[0] == "", garbage
+
+
+def test_node18_is_past_and_node22_is_not(monkeypatch):
+    stub_cycles(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {".nvmrc": "18\n"})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "package-lock.json"))
+        row = [x for x in f if x["kind"] == "node 18.x"][0]
+        assert row["state"] == "past"
+        assert row["eol"] == date(2025, 4, 30)
+        assert row["source"] == "endoflife.date"
+        assert "end of life 2025-04-30 (603 days ago)" in row["detail"]
+        assert row["item"] == ".nvmrc: 18"  # the verdict cites the file it came from
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {".nvmrc": "22\n"})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "package-lock.json"))
+        assert not [x for x in f if x["state"] in ("past", "soon")]  # 22 is fine, so nothing to say
+        f_soon = check.analyze({}, "", "", 200, TODAY, lockfile=os.path.join(repo, "package-lock.json"))
+        soon = [x for x in f_soon if x["state"] == "soon"][0]
+        assert soon["kind"] == "node 22.x" and "in 127 days" in soon["detail"]
+
+
+def test_python38_is_past_and_python312_is_not(monkeypatch):
+    stub_cycles(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {".python-version": "3.8\n"})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "pyproject.toml"))
+        row = [x for x in f if x["kind"] == "python 3.8"][0]
+        assert row["state"] == "past" and row["eol"] == date(2024, 10, 7)
+        assert row["source"] == "endoflife.date"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {".python-version": "3.12\n"})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "pyproject.toml"))
+        assert not [x for x in f if x["state"] in ("past", "soon")]
+
+
+def test_runtime_verdicts_land_in_the_summary_table(monkeypatch):
+    stub_cycles(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {".nvmrc": "18\n", ".python-version": "3.8\n"})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "package-lock.json"))
+        text = check.render(f, TODAY)
+        assert "| Dependency | Version | Status | EOL date | Days left | Source |" in text
+        node_row = [l for l in text.splitlines() if l.startswith("| node 18.x ")][0]
+        assert "2025-04-30" in node_row and "past (603d)" in node_row and "endoflife.date" in node_row
+        py_row = [l for l in text.splitlines() if l.startswith("| python 3.8 ")][0]
+        assert "2024-10-07" in py_row and "endoflife.date" in py_row
+        assert "endoflife.date" in text  # attribution line, as every other check
+
+
+def test_exact_pin_file_beats_a_weaker_declaration(monkeypatch):
+    stub_cycles(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        # .nvmrc says 18, package.json engines says >=22: the exact pin wins, and
+        # the disagreement is shown rather than dropped.
+        repo = make_repo(tmp, {".nvmrc": "18\n",
+                               "package.json": json.dumps({"engines": {"node": ">=22"}})})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY,
+                          lockfile=os.path.join(repo, "package-lock.json"))
+        verdicts = [x for x in f if x.get("source") == "endoflife.date"]
+        assert len(verdicts) == 1 and verdicts[0]["kind"] == "node 18.x"
+        assert verdicts[0]["item"] == ".nvmrc: 18"
+        also = [x for x in f if x["state"] == "info"]
+        assert also and ">=22" in also[0]["detail"] and "package.json engines.node" in also[0]["item"]
+
+
+def test_engines_field_is_read_when_there_is_no_pin_file(monkeypatch):
+    stub_cycles(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {"package.json": json.dumps({"engines": {"node": ">=18 <19"}})})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "package-lock.json"))
+        row = [x for x in f if x["kind"] == "node 18.x"][0]
+        assert row["state"] == "past" and row["item"] == "package.json engines.node: >=18 <19"
+        assert "lower bound" not in row["detail"]  # >=18 <19 cannot leave 18.x, so no caveat
+
+
+def test_pyproject_requires_python_is_the_python_declaration(monkeypatch):
+    stub_cycles(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {"pyproject.toml": '[project]\nname = "x"\nrequires-python = ">=3.8"\n'})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "pyproject.toml"))
+        row = [x for x in f if x["kind"] == "python 3.8"][0]
+        assert row["state"] == "past"
+        assert row["item"] == 'pyproject.toml requires-python: >=3.8'
+        assert "lower bound" in row["detail"]
+
+
+def test_a_spec_we_cannot_read_is_reported_as_unknown(monkeypatch):
+    asked = stub_cycles(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {"package.json": json.dumps({"engines": {"node": "lts/*"}})})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "package-lock.json"))
+        unknown = [x for x in f if x["state"] == "unknown"]
+        assert unknown and "lts/*" in unknown[0]["detail"]
+        assert not any(x["state"] == "past" for x in f)  # unknown is never a guess
+        assert asked == []  # nothing nameable, so endoflife.date was not even asked
+
+
+def test_garbage_version_is_unknown_not_a_crash(monkeypatch):
+    stub_cycles(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {".nvmrc": "not-a-version\n"})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "package-lock.json"))
+        assert all(x["state"] == "unknown" for x in f)
+        assert not any(x["state"] in ("past", "soon") for x in f)
+
+
+def test_offline_fallback_says_could_not_check(monkeypatch):
+    def boom(product, timeout=15):
+        raise urllib.error.URLError("no network")
+    monkeypatch.setattr(check, "fetch_cycles", boom)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {".nvmrc": "18\n", ".python-version": "3.8\n"})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "package-lock.json"))
+        assert f and all(x["state"] == "unknown" for x in f)
+        assert all("could not check (network)" in x["detail"] for x in f)
+        assert not any(x["state"] in ("past", "soon") for x in f)  # offline never fails a build
+
+
+def test_cycles_are_looked_up_once_per_run(monkeypatch):
+    asked = stub_cycles(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {".nvmrc": "18\n", ".python-version": "3.8\n"})
+        check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "package-lock.json"))
+        assert asked == ["node", "python"]  # two products, one lookup each
+
+
+def test_runtime_lookup_cap_is_stated_not_silent(monkeypatch):
+    asked = stub_cycles(monkeypatch)
+    monkeypatch.setattr(check, "MAX_RUNTIME_LOOKUPS", 0)  # pretend the cap is already spent
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {".nvmrc": "18\n"})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "package-lock.json"))
+        assert asked == []
+        assert f and f[0]["state"] == "unknown" and "lookups" in f[0]["detail"]
+
+
+def test_a_repo_that_declares_nothing_gets_no_runtime_rows(monkeypatch):
+    asked = stub_cycles(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {"package.json": json.dumps({"name": "no-engines"})})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "package-lock.json"))
+        assert f == [] and asked == []  # no basis for a verdict means no row at all
+
+
+def test_runtime_input_with_nothing_to_read_says_so(monkeypatch):
+    stub_cycles(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {"package.json": "{}"})
+        f = check.analyze(npm_lock(), "python", "", 60, TODAY, lockfile=os.path.join(repo, "package-lock.json"))
+        assert len(f) == 1 and f[0]["state"] == "unknown" and "nothing in this repo declares" in f[0]["detail"]
+
+
+def test_version_file_with_several_versions_says_so(monkeypatch):
+    stub_cycles(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {".python-version": "3.13.1\n3.12.7\n"})
+        f = check.analyze(npm_lock(), "", "", 60, TODAY, lockfile=os.path.join(repo, "pyproject.toml"))
+        note = [x for x in f if x["kind"] == "note" and "lists 2 versions" in x["detail"]]
+        assert note and note[0]["state"] == "unknown"
+        assert not [x for x in f if x["state"] in ("past", "soon")]  # 3.13/3.12 are both fine
+
+
+def test_read_version_file_tolerates_junk():
+    with tempfile.TemporaryDirectory() as tmp:
+        assert check.read_version_file(os.path.join(tmp, ".nvmrc")) == ("", "")  # absent is not an error
+        path = os.path.join(tmp, ".nvmrc")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n# a comment\n\n  20.11.1  \n")
+        assert check.read_version_file(path) == ("20.11.1", "")
+
+
+def test_main_runs_the_runtime_check(monkeypatch):
+    stub_cycles(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {".nvmrc": "18\n",
+                               "package-lock.json": json.dumps({"lockfileVersion": 3,
+                                                                "packages": {"": {"name": "d"}}})})
+        summary, outputs = os.path.join(tmp, "s.md"), os.path.join(tmp, "o.txt")
+        monkeypatch.setenv("EOLW_LOCKFILE", os.path.join(repo, "package-lock.json"))
+        monkeypatch.setenv("EOLW_RUNTIME", "")
+        monkeypatch.setenv("EOLW_WARN_DAYS", "60")
+        monkeypatch.setenv("EOLW_FAIL_ON", "never")
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", summary)
+        monkeypatch.setenv("GITHUB_OUTPUT", outputs)
+        assert check.main() == 0  # fail-on never: a past-EOL runtime must not break the build
+        text = open(summary, encoding="utf-8").read()
+        assert "node 18.x" in text and "2025-04-30" in text and "endoflife.date" in text
+        assert "failing=1" in open(outputs, encoding="utf-8").read()
+
+        monkeypatch.setenv("EOLW_FAIL_ON", "error")
+        assert check.main() == 1  # and it can fail the job when asked to
+
+
+def test_main_offline_never_breaks_the_build(monkeypatch):
+    def boom(product, timeout=15):
+        raise OSError("no network")
+    monkeypatch.setattr(check, "fetch_cycles", boom)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = make_repo(tmp, {".nvmrc": "18\n",
+                               "package.json": json.dumps({"engines": {"node": ">=18"}})})
+        summary = os.path.join(tmp, "s.md")
+        monkeypatch.setenv("EOLW_LOCKFILE", os.path.join(repo, "package.json"))
+        monkeypatch.setenv("EOLW_RUNTIME", "")
+        monkeypatch.setenv("EOLW_WARN_DAYS", "60")
+        monkeypatch.setenv("EOLW_FAIL_ON", "error")
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", summary)
+        monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+        assert check.main() == 0  # unknown is not a finding we can fail on
+        assert "could not check (network)" in open(summary, encoding="utf-8").read()
+
+
 if __name__ == "__main__":
     raise SystemExit("run: python3 -m pytest tests -q")
